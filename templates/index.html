@@ -1,0 +1,285 @@
+<!DOCTYPE html>
+<html>
+<head>
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Kiosk Brightness Control</title>
+
+    <style>
+        :root {
+            --bg: #111;
+            --card: #1e1e1e;
+            --text: #fff;
+            --subtle: #aaa;
+            --accent: #4CAF50;
+            --danger: #d9534f;
+        }
+
+        body.light {
+            --bg: #f5f5f5;
+            --card: #ffffff;
+            --text: #111;
+            --subtle: #666;
+        }
+
+        body {
+            margin: 0;
+            font-family: -apple-system, BlinkMacSystemFont, sans-serif;
+            background: var(--bg);
+            color: var(--text);
+            transition: background 0.3s, color 0.3s;
+        }
+
+        header {
+            padding: 20px;
+            text-align: center;
+            font-size: 22px;
+            font-weight: bold;
+            position: relative;
+        }
+
+        .theme-toggle {
+            position: absolute;
+            right: 20px;
+            top: 20px;
+            cursor: pointer;
+            font-size: 14px;
+            color: var(--subtle);
+        }
+
+        .container {
+            padding: 20px;
+            max-width: 600px;
+            margin: auto;
+        }
+
+        .card {
+            background: var(--card);
+            padding: 20px;
+            margin-bottom: 20px;
+            border-radius: 16px;
+            box-shadow: 0 4px 20px rgba(0,0,0,0.2);
+        }
+
+        /* NEW: header row */
+        .card-header {
+            display: flex;
+            justify-content: space-between;
+            align-items: center;
+            margin-bottom: 15px;
+        }
+
+        .kiosk-title {
+            font-size: 18px;
+            text-transform: capitalize;
+        }
+
+        input[type=range] {
+            width: 100%;
+            height: 40px;
+        }
+
+        .percentage {
+            font-size: 28px;
+            margin-top: 10px;
+        }
+
+        .status {
+            font-size: 13px;
+            margin-top: 8px;
+            color: var(--subtle);
+        }
+
+        /* Updated reboot styling */
+        .reboot-btn {
+            padding: 6px 12px;
+            border-radius: 8px;
+            border: none;
+            font-size: 12px;
+            background: var(--danger);
+            color: white;
+            cursor: pointer;
+        }
+
+        .reboot-btn:disabled {
+            opacity: 0.6;
+            cursor: not-allowed;
+        }
+
+        @media (max-width: 500px) {
+            .percentage {
+                font-size: 22px;
+            }
+        }
+    </style>
+</head>
+<body>
+
+<header>
+    <div>Kiosk Brightness</div>
+    <div class="theme-toggle" onclick="toggleTheme()">🌙</div>
+</header>
+
+<div class="container" id="kioskContainer"></div>
+
+<script>
+const kiosks = {{ kiosks|tojson }};
+const container = document.getElementById("kioskContainer");
+
+let debounceTimers = {};
+let autoRefreshInterval = null;
+
+/* ---------------- THEME ---------------- */
+
+function toggleTheme() {
+    document.body.classList.toggle("light");
+    localStorage.setItem("theme",
+        document.body.classList.contains("light") ? "light" : "dark"
+    );
+}
+
+(function initTheme() {
+    const saved = localStorage.getItem("theme");
+    if (saved === "light") {
+        document.body.classList.add("light");
+    }
+})();
+
+/* ---------------- API ---------------- */
+
+async function fetchBrightness(kiosk) {
+    try {
+        const res = await fetch(`/brightness-get?kiosk=${kiosk}`);
+        const data = await res.json();
+        return data.brightness;
+    } catch {
+        return null;
+    }
+}
+
+async function setBrightness(kiosk, value) {
+    try {
+        await fetch(`/brightness-set?kiosk=${kiosk}&brightness=${value}`, {
+            method: "POST"
+        });
+        return true;
+    } catch {
+        return false;
+    }
+}
+
+async function rebootKiosk(kiosk) {
+    try {
+        const res = await fetch(`/reboot?kiosk=${kiosk}`, {
+            method: "POST"
+        });
+        return res.ok;
+    } catch {
+        return false;
+    }
+}
+
+/* ---------------- UI ---------------- */
+
+function createKioskCard(kiosk) {
+    const card = document.createElement("div");
+    card.className = "card";
+
+    card.innerHTML = `
+        <div class="card-header">
+            <div class="kiosk-title">${kiosk}</div>
+            <button class="reboot-btn">Reboot</button>
+        </div>
+
+        <input type="range" min="0" max="100" step="1" value="50">
+
+        <div class="percentage"><span>50</span>%</div>
+
+        <div class="status">Loading...</div>
+    `;
+
+    const slider = card.querySelector("input");
+    const percentageLabel = card.querySelector(".percentage span");
+    const status = card.querySelector(".status");
+    const rebootBtn = card.querySelector(".reboot-btn");
+
+    fetchBrightness(kiosk).then(value => {
+        if (value !== null) {
+            slider.value = value;
+            percentageLabel.innerText = value;
+            status.innerText = "Ready";
+        } else {
+            status.innerText = "Offline";
+        }
+    });
+
+    slider.addEventListener("input", (e) => {
+        percentageLabel.innerText = e.target.value;
+        status.innerText = "Editing...";
+
+        clearTimeout(debounceTimers[kiosk]);
+
+        debounceTimers[kiosk] = setTimeout(async () => {
+            status.innerText = "Updating...";
+            const success = await setBrightness(kiosk, e.target.value);
+            status.innerText = success ? "Synced" : "Failed";
+        }, 300);
+    });
+
+    rebootBtn.addEventListener("click", async () => {
+        if (!confirm(`Reboot ${kiosk}?`)) return;
+
+        rebootBtn.disabled = true;
+        status.innerText = "Rebooting...";
+
+        const success = await rebootKiosk(kiosk);
+
+        if (success) {
+            status.innerText = "Reboot command sent";
+        } else {
+            status.innerText = "Reboot failed";
+            rebootBtn.disabled = false;
+            return;
+        }
+
+        setTimeout(() => {
+            rebootBtn.disabled = false;
+        }, 10000);
+    });
+
+    container.appendChild(card);
+}
+
+function startAutoRefresh() {
+    autoRefreshInterval = setInterval(async () => {
+        for (const kiosk of kiosks) {
+            const cards = document.querySelectorAll(".card");
+
+            cards.forEach(async (card) => {
+                if (card.querySelector(".kiosk-title").innerText === kiosk) {
+                    const slider = card.querySelector("input");
+                    const percentageLabel = card.querySelector(".percentage span");
+                    const status = card.querySelector(".status");
+
+                    const latest = await fetchBrightness(kiosk);
+
+                    if (latest !== null && slider.value != latest) {
+                        slider.value = latest;
+                        percentageLabel.innerText = latest;
+                        status.innerText = "Auto-updated";
+                    }
+
+                    if (latest === null) {
+                        status.innerText = "Offline";
+                    }
+                }
+            });
+        }
+    }, 10000);
+}
+
+kiosks.forEach(createKioskCard);
+startAutoRefresh();
+</script>
+
+</body>
+</html>
